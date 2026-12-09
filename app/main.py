@@ -1,19 +1,25 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Literal
+import hashlib
+import json
+import logging
+import os
+from typing import Any
 
 from fastapi import FastAPI, HTTPException
-from app.domain.projector import Projection, should_apply
 from app.domain.status import Status, rank_for
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import DateTime, Integer, String, create_engine
+from sqlalchemy import DateTime, Integer, String, case, create_engine, func, tuple_
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.sqlite import JSON as SQLiteJSON
 from sqlalchemy.engine import Engine
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 DATABASE_URL = "postgresql+psycopg://postgres:postgres@localhost:5432/call_state"
+logger = logging.getLogger(__name__)
 
 
 class Base(DeclarativeBase):
@@ -28,6 +34,8 @@ class WebhookEvent(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     metadata_json: Mapped[dict[str, Any]] = mapped_column("metadata", JSONB().with_variant(SQLiteJSON, "sqlite"), nullable=False, default=dict)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
 class CallState(Base):
@@ -38,7 +46,10 @@ class CallState(Base):
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     event_id: Mapped[str] = mapped_column(String(255), nullable=False)
     status_rank: Mapped[int] = mapped_column(Integer, nullable=False)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column("metadata", JSONB().with_variant(SQLiteJSON, "sqlite"), nullable=False, default=dict)
+    event_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 
 
 class EventIn(BaseModel):
@@ -86,35 +97,66 @@ def make_engine(url: str) -> Engine:
 
 
 def create_app(engine: Engine | None = None, *, create_schema: bool = True) -> FastAPI:
-    database = engine or make_engine(__import__("os").environ.get("DATABASE_URL", DATABASE_URL))
+    database = engine or make_engine(os.environ.get("DATABASE_URL", DATABASE_URL))
     if create_schema:
         Base.metadata.create_all(database)
 
     app = FastAPI(title="Call State API", version="1.0.0")
     app.state.engine = database
 
-    @app.post("/webhooks/call-status", response_model=EventOut, status_code=202)
+    @app.post("/webhooks/call-status", response_model=EventOut, status_code=200)
     def ingest_event(event: EventIn) -> EventOut:
+        payload = event.model_dump(mode="json")
+        payload_hash = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        insert = pg_insert if database.dialect.name == "postgresql" else sqlite_insert
+        incoming_rank = rank_for(event.status)
+
         with Session(database) as session, session.begin():
-            existing = session.get(WebhookEvent, event.event_id)
-            if existing:
-                if (existing.call_id, existing.status, existing.timestamp) != (event.call_id, event.status, event.timestamp):
-                    raise HTTPException(status_code=409, detail="event_id was already used for a different event")
+            event_insert = insert(WebhookEvent).values(
+                event_id=event.event_id,
+                call_id=event.call_id,
+                status=event.status,
+                timestamp=event.timestamp,
+                metadata_json=event.metadata,
+                payload_hash=payload_hash,
+            ).on_conflict_do_nothing(index_elements=[WebhookEvent.event_id]).returning(WebhookEvent.event_id)
+            inserted_id = session.execute(event_insert).scalar_one_or_none()
+            if inserted_id is None:
+                original = session.get(WebhookEvent, event.event_id)
+                if original and original.payload_hash != payload_hash:
+                    logger.warning("event_payload_conflict", extra={"event_id": event.event_id, "call_id": event.call_id})
                 return EventOut(event_id=event.event_id, call_id=event.call_id, status=event.status, timestamp=event.timestamp, duplicate=True)
 
-            session.add(WebhookEvent(event_id=event.event_id, call_id=event.call_id, status=event.status, timestamp=event.timestamp, metadata_json=event.metadata))
-            state = session.get(CallState, event.call_id)
-            if state is None:
-                session.add(CallState(call_id=event.call_id, status=event.status, timestamp=event.timestamp, event_id=event.event_id, status_rank=rank_for(event.status)))
-            elif should_apply(
-                Projection(state.status, state.timestamp, state.event_id),
-                Projection(event.status, event.timestamp, event.event_id),
-            ):
-                state.status = event.status
-                state.timestamp = event.timestamp
-                state.event_id = event.event_id
-                state.status_rank = rank_for(event.status)
-                state.revision += 1
+            candidate = insert(CallState).values(
+                call_id=event.call_id,
+                status=event.status,
+                timestamp=event.timestamp,
+                event_id=event.event_id,
+                status_rank=incoming_rank,
+                metadata_json=event.metadata,
+                event_count=1,
+                revision=1,
+            )
+            excluded = candidate.excluded
+            wins = tuple_(excluded.status_rank, excluded.timestamp, excluded.event_id) > tuple_(
+                CallState.status_rank, CallState.timestamp, CallState.event_id
+            )
+            state_upsert = candidate.on_conflict_do_update(
+                index_elements=[CallState.call_id],
+                set_={
+                    "status": case((wins, excluded.status), else_=CallState.status),
+                    "timestamp": case((wins, excluded.timestamp), else_=CallState.timestamp),
+                    "event_id": case((wins, excluded.event_id), else_=CallState.event_id),
+                    "status_rank": case((wins, excluded.status_rank), else_=CallState.status_rank),
+                    "metadata": case((wins, excluded["metadata"]), else_=CallState.metadata_json),
+                    "event_count": CallState.event_count + 1,
+                    "revision": case((wins, CallState.revision + 1), else_=CallState.revision),
+                    "updated_at": case((wins, func.now()), else_=CallState.updated_at),
+                },
+            )
+            session.execute(state_upsert)
 
         return EventOut(event_id=event.event_id, call_id=event.call_id, status=event.status, timestamp=event.timestamp, duplicate=False)
 

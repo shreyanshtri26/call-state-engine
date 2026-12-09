@@ -32,8 +32,8 @@ def test_late_in_progress_does_not_regress_completed_state():
         "metadata": {},
     }
 
-    assert api.post("/webhooks/call-status", json=completed).status_code == 202
-    assert api.post("/webhooks/call-status", json=in_progress).status_code == 202
+    assert api.post("/webhooks/call-status", json=completed).status_code == 200
+    assert api.post("/webhooks/call-status", json=in_progress).status_code == 200
     state = api.get("/calls/call_1")
 
     assert state.status_code == 200
@@ -42,7 +42,7 @@ def test_late_in_progress_does_not_regress_completed_state():
     assert state.json()["revision"] == 1
 
 
-def test_duplicate_event_is_idempotent_and_conflicting_id_is_rejected():
+def test_duplicate_event_is_idempotent_and_conflicting_id_keeps_first_payload():
     api = client()
     event = {
         "event_id": "evt_1",
@@ -54,13 +54,15 @@ def test_duplicate_event_is_idempotent_and_conflicting_id_is_rejected():
 
     first = api.post("/webhooks/call-status", json=event)
     replay = api.post("/webhooks/call-status", json=event)
-    assert first.status_code == replay.status_code == 202
+    assert first.status_code == replay.status_code == 200
     assert first.json()["duplicate"] is False
     assert replay.json()["duplicate"] is True
     assert api.get("/calls/call_1").json()["revision"] == 1
 
     conflict = {**event, "status": "failed"}
-    assert api.post("/webhooks/call-status", json=conflict).status_code == 409
+    assert api.post("/webhooks/call-status", json=conflict).status_code == 200
+    assert api.post("/webhooks/call-status", json=conflict).json()["duplicate"] is True
+    assert api.get("/calls/call_1").json()["status"] == "ringing"
 
 
 def test_status_rank_precedes_timestamp():
@@ -80,6 +82,6 @@ def test_status_rank_precedes_timestamp():
         "metadata": {},
     }
 
-    assert api.post("/webhooks/call-status", json=completed).status_code == 202
-    assert api.post("/webhooks/call-status", json=later_progress).status_code == 202
+    assert api.post("/webhooks/call-status", json=completed).status_code == 200
+    assert api.post("/webhooks/call-status", json=later_progress).status_code == 200
     assert api.get("/calls/call_2").json()["status"] == "completed"

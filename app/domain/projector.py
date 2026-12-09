@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 
 from app.domain.status import Status, rank_for
 
@@ -12,7 +12,13 @@ class Projection:
 
     @property
     def key(self) -> tuple[int, datetime, str]:
-        return (rank_for(self.status), self.timestamp, self.event_id)
+        # SQLite may return a naive datetime for a TIMESTAMP WITH TIME ZONE column.
+        timestamp = self.timestamp
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        else:
+            timestamp = timestamp.astimezone(timezone.utc)
+        return (rank_for(self.status), timestamp, self.event_id)
 
 
 def should_apply(current: Projection | None, incoming: Projection) -> bool:
