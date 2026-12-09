@@ -1,0 +1,63 @@
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.pool import StaticPool
+
+from app.main import Base, create_app
+
+
+def client():
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    return TestClient(create_app(engine, create_schema=False))
+
+
+def test_late_in_progress_does_not_regress_completed_state():
+    api = client()
+    completed = {
+        "event_id": "evt_complete",
+        "call_id": "call_1",
+        "status": "completed",
+        "timestamp": "2024-01-15T10:30:00Z",
+        "metadata": {},
+    }
+    in_progress = {
+        "event_id": "evt_progress",
+        "call_id": "call_1",
+        "status": "in-progress",
+        "timestamp": "2024-01-15T10:20:00Z",
+        "metadata": {},
+    }
+
+    assert api.post("/webhooks/call-status", json=completed).status_code == 202
+    assert api.post("/webhooks/call-status", json=in_progress).status_code == 202
+    state = api.get("/calls/call_1")
+
+    assert state.status_code == 200
+    assert state.json()["status"] == "completed"
+    assert state.json()["event_id"] == "evt_complete"
+    assert state.json()["revision"] == 1
+
+
+def test_duplicate_event_is_idempotent_and_conflicting_id_is_rejected():
+    api = client()
+    event = {
+        "event_id": "evt_1",
+        "call_id": "call_1",
+        "status": "ringing",
+        "timestamp": "2024-01-15T10:10:00Z",
+        "metadata": {"provider": "test"},
+    }
+
+    first = api.post("/webhooks/call-status", json=event)
+    replay = api.post("/webhooks/call-status", json=event)
+    assert first.status_code == replay.status_code == 202
+    assert first.json()["duplicate"] is False
+    assert replay.json()["duplicate"] is True
+    assert api.get("/calls/call_1").json()["revision"] == 1
+
+    conflict = {**event, "status": "failed"}
+    assert api.post("/webhooks/call-status", json=conflict).status_code == 409
