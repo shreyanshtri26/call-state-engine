@@ -1,4 +1,5 @@
 import logging
+import json
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -41,9 +42,22 @@ async def require_signed_event(request: Request) -> EventIn:
         )
     except SignatureError as exc:
         source_ip = request.client.host if request.client else None
+        event_id = None
+        try:
+            untrusted = json.loads(body)
+            candidate = untrusted.get("event_id") if isinstance(untrusted, dict) else None
+            if isinstance(candidate, str) and candidate.strip():
+                event_id = candidate[:255]
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            pass
         logger.warning(
             "webhook_signature_rejected",
-            extra={"source_ip": source_ip, "key_id": request.headers.get("x-key-id"), "reason": str(exc)},
+            extra={
+                "source_ip": source_ip,
+                "event_id": event_id,
+                "key_id": request.headers.get("x-key-id"),
+                "reason": str(exc),
+            },
         )
         raise HTTPException(status_code=401, detail="invalid webhook signature") from exc
 

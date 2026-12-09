@@ -74,7 +74,9 @@ def test_missing_bad_stale_and_unknown_signatures_are_rejected(caplog):
     assert post_body(api, body, malformed).status_code == 401
     assert post_body(api, body, stale).status_code == 401
     assert post_body(api, body, unknown_key).status_code == 401
-    assert any(record.message == "webhook_signature_rejected" for record in caplog.records)
+    rejected = [record for record in caplog.records if record.message == "webhook_signature_rejected"]
+    assert rejected
+    assert rejected[-1].event_id == "evt_secure"
     assert api.get("/calls/call_secure").status_code == 404
 
 
