@@ -61,3 +61,25 @@ def test_duplicate_event_is_idempotent_and_conflicting_id_is_rejected():
 
     conflict = {**event, "status": "failed"}
     assert api.post("/webhooks/call-status", json=conflict).status_code == 409
+
+
+def test_status_rank_precedes_timestamp():
+    api = client()
+    completed = {
+        "event_id": "evt_complete",
+        "call_id": "call_2",
+        "status": "completed",
+        "timestamp": "2024-01-15T10:20:00Z",
+        "metadata": {},
+    }
+    later_progress = {
+        "event_id": "evt_progress",
+        "call_id": "call_2",
+        "status": "in-progress",
+        "timestamp": "2024-01-15T10:30:00Z",
+        "metadata": {},
+    }
+
+    assert api.post("/webhooks/call-status", json=completed).status_code == 202
+    assert api.post("/webhooks/call-status", json=later_progress).status_code == 202
+    assert api.get("/calls/call_2").json()["status"] == "completed"
