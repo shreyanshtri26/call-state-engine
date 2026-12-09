@@ -17,9 +17,14 @@ Or run `make up`. The API waits for PostgreSQL, applies Alembic migrations, and 
 Send a webhook:
 
 ```sh
+BODY='{"event_id":"evt_done","call_id":"call_123","status":"completed","timestamp":"2024-01-15T10:30:00Z","metadata":{"provider":"example"}}'
+T=$(date +%s)
+V1=$(printf '%s.%s' "$T" "$BODY" | openssl dgst -sha256 -hmac 'local-dev-secret-change-me' -hex | sed 's/^.*= //')
 curl -X POST http://localhost:8000/webhooks/calls \
   -H 'Content-Type: application/json' \
-  -d '{"event_id":"evt_done","call_id":"call_123","status":"completed","timestamp":"2024-01-15T10:30:00Z","metadata":{"provider":"example"}}'
+  -H 'X-Key-Id: local' \
+  -H "X-Signature: t=$T,v1=$V1" \
+  --data-binary "$BODY"
 ```
 
 - `POST /webhooks/calls` returns `200` only after the event and projection commit. `/webhooks/call-status` remains as a compatibility alias.
@@ -35,6 +40,9 @@ curl -X POST http://localhost:8000/webhooks/calls \
 - **Audit and transaction:** every unique event, including a losing/late event, remains in the append-only log. A single unit of work inserts the event and conditionally upserts state. The per-call upsert serializes concurrent updates in PostgreSQL. `event_count` counts unique events; `revision` changes only when the winning projection changes.
 - **Boundaries:** request schemas and validation, stateless routes, orchestration services, repositories, transaction handling, and ORM models are separate. `app/domain` stays free of FastAPI and database imports; a test enforces that rule.
 - **Validation:** unknown statuses, blank IDs, naive timestamps, and extra top-level fields are rejected before persistence.
+- **Webhook authentication:** signature verification runs over raw request bytes before JSON parsing. `X-Signature` is `t=<unix-seconds>,v1=<hex HMAC-SHA256>` over `<timestamp>.<raw-body>`; `X-Key-Id` selects an active secret. The timestamp tolerance is 300 seconds and request bodies are capped at 1 MiB.
+
+Set `WEBHOOK_HMAC_SECRETS` to a JSON object of key IDs and secrets, for example `{"k2":"new-secret","k1":"old-secret"}`. During rotation, add the new key while retaining the old key, switch providers to the new key ID, then remove the old entry after confirmation. The Compose value `local-dev-secret-change-me` is for local development only; replace it for any deployed environment. Missing signatures, unknown key IDs, invalid signatures, and stale timestamps return `401`; an oversized body returns `413`; a validly signed invalid event returns `422` without persistence.
 
 ## Tests and migrations
 
@@ -47,9 +55,10 @@ API and projector unit tests use SQLite. The PostgreSQL concurrency integration 
 
 The PostgreSQL model-based test compares every API write with an independent max-key reference model over generated interleavings, exact replays/conflicts, per-call IDs, offset/equal/future timestamps, metadata, and stored event counts. It runs 50 Hypothesis examples and is marked `slow`; run it with `TEST_DATABASE_URL=... python -m pytest tests/integration/test_model_based.py`.
 
+Security tests cover rotation, stale/unknown/malformed/tampered signatures, missing headers, raw-byte fidelity, request-size limits, and validation after authentication. The local HTTP example uses OpenSSL to sign the exact bytes sent by curl.
+
 ## Known gaps
 
-- Webhook signature verification, shared-secret rotation, and request authentication are not implemented.
 - No rate limiting, provider-specific timestamp sanity checks, dead-letter quarantine, retention/archival, or production observability/metrics.
 - No multi-region or database failover configuration.
 - Concurrency coverage is exercised in CI against PostgreSQL, but behavior under production-sized load still needs measurement.
@@ -57,4 +66,4 @@ The PostgreSQL model-based test compares every API write with an independent max
 
 ## With more time
 
-Move projection work to an outbox and queue partitioned by `call_id`. The database transaction would still durably deduplicate and append the event, while consumers use the same pure max-projector and can be scaled or replayed independently. Before that, add provider signature verification and confirm the `completed` versus `failed` tie-break with domain owners.
+Move projection work to an outbox and queue partitioned by `call_id`. The database transaction would still durably deduplicate and append the event, while consumers use the same pure max-projector and can be scaled or replayed independently. Also confirm the `completed` versus `failed` tie-break with domain owners.

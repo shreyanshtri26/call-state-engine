@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import string
 import uuid
@@ -11,7 +12,9 @@ from hypothesis import given, settings, strategies as st
 from httpx import ASGITransport, AsyncClient
 
 from app.db.session import make_engine
+from app.core.config import SecuritySettings
 from app.main import create_app
+from tests.auth_helpers import TEST_SECRETS, sign_body
 from tests.reference_model import dedup_by_event_id, expected_event_count, expected_state
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
@@ -67,7 +70,7 @@ def event_op(draw: st.DrawFn) -> EventOp:
 def test_api_projection_matches_independent_model_after_every_write(ops: list[EventOp]) -> None:
     assert TEST_DATABASE_URL is not None
     engine = make_engine(TEST_DATABASE_URL)
-    app = create_app(engine, create_schema=False)
+    app = create_app(engine, create_schema=False, security_settings=SecuritySettings(TEST_SECRETS))
     namespace = uuid.uuid4().hex
     sent: dict[str, list[dict[str, Any]]] = {}
 
@@ -79,7 +82,12 @@ def test_api_projection_matches_independent_model_after_every_write(ops: list[Ev
                 duplicate = any(item["event_id"] == body["event_id"] for item in sent.get(call_id, []))
                 sent.setdefault(call_id, []).append(body)
 
-                response = await client.post("/webhooks/calls", json=body)
+                raw_body = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                response = await client.post(
+                    "/webhooks/calls",
+                    content=raw_body,
+                    headers={"Content-Type": "application/json", **sign_body(raw_body)},
+                )
                 assert response.status_code == 200, (op, response.text)
                 assert response.json()["duplicate"] is duplicate
 

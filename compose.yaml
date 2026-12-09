@@ -18,6 +18,9 @@ services:
     build: .
     environment:
       DATABASE_URL: postgresql+psycopg://postgres:postgres@db:5432/call_state
+      WEBHOOK_HMAC_SECRETS: '{"local":"local-dev-secret-change-me"}'
+      WEBHOOK_HMAC_TOLERANCE_SECONDS: "300"
+      WEBHOOK_MAX_BODY_BYTES: "1048576"
     ports:
       - "8000:8000"
     depends_on:

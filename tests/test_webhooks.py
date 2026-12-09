@@ -1,9 +1,12 @@
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from app.db.models_orm import Base
+from app.db.models_orm import Base, WebhookEvent
 from app.main import create_app
+from app.core.config import SecuritySettings
+from tests.auth_helpers import TEST_SECRETS, post_signed_event
 
 
 def client():
@@ -13,7 +16,11 @@ def client():
         poolclass=StaticPool,
     )
     Base.metadata.create_all(engine)
-    return TestClient(create_app(engine, create_schema=False))
+    return TestClient(create_app(
+        engine,
+        create_schema=False,
+        security_settings=SecuritySettings(TEST_SECRETS),
+    ))
 
 
 def test_late_in_progress_does_not_regress_completed_state():
@@ -33,8 +40,8 @@ def test_late_in_progress_does_not_regress_completed_state():
         "metadata": {},
     }
 
-    assert api.post("/webhooks/call-status", json=completed).status_code == 200
-    assert api.post("/webhooks/call-status", json=in_progress).status_code == 200
+    assert post_signed_event(api, completed, path="/webhooks/call-status").status_code == 200
+    assert post_signed_event(api, in_progress, path="/webhooks/call-status").status_code == 200
     state = api.get("/calls/call_1")
 
     assert state.status_code == 200
@@ -53,17 +60,21 @@ def test_duplicate_event_is_idempotent_and_conflicting_id_keeps_first_payload():
         "metadata": {"provider": "test"},
     }
 
-    first = api.post("/webhooks/call-status", json=event)
-    replay = api.post("/webhooks/call-status", json=event)
+    first = post_signed_event(api, event, path="/webhooks/call-status")
+    replay = post_signed_event(api, event, path="/webhooks/call-status")
     assert first.status_code == replay.status_code == 200
     assert first.json()["duplicate"] is False
     assert replay.json()["duplicate"] is True
     assert api.get("/calls/call_1").json()["revision"] == 1
+    with Session(api.app.state.engine) as session:
+        original_hash = session.get(WebhookEvent, "evt_1").payload_hash
 
     conflict = {**event, "status": "failed"}
-    assert api.post("/webhooks/call-status", json=conflict).status_code == 200
-    assert api.post("/webhooks/call-status", json=conflict).json()["duplicate"] is True
+    assert post_signed_event(api, conflict, path="/webhooks/call-status").status_code == 200
+    assert post_signed_event(api, conflict, path="/webhooks/call-status").json()["duplicate"] is True
     assert api.get("/calls/call_1").json()["status"] == "ringing"
+    with Session(api.app.state.engine) as session:
+        assert session.get(WebhookEvent, "evt_1").payload_hash == original_hash
 
 
 def test_status_rank_precedes_timestamp():
@@ -83,8 +94,8 @@ def test_status_rank_precedes_timestamp():
         "metadata": {},
     }
 
-    assert api.post("/webhooks/call-status", json=completed).status_code == 200
-    assert api.post("/webhooks/call-status", json=later_progress).status_code == 200
+    assert post_signed_event(api, completed, path="/webhooks/call-status").status_code == 200
+    assert post_signed_event(api, later_progress, path="/webhooks/call-status").status_code == 200
     assert api.get("/calls/call_2").json()["status"] == "completed"
 
 
@@ -104,8 +115,8 @@ def test_audit_log_contains_losing_events_and_state_counts_all_events():
         "timestamp": "2024-01-15T10:20:00Z",
         "metadata": {},
     }
-    api.post("/webhooks/calls", json=completed)
-    api.post("/webhooks/calls", json=progress)
+    post_signed_event(api, completed)
+    post_signed_event(api, progress)
 
     state = api.get("/calls/call_audit").json()
     events = api.get("/calls/call_audit/events").json()
@@ -130,4 +141,4 @@ def test_invalid_status_and_naive_timestamp_are_rejected():
         "timestamp": "2024-01-15T10:30:00",
         "metadata": {},
     }
-    assert api.post("/webhooks/calls", json=payload).status_code == 422
+    assert post_signed_event(api, payload).status_code == 422
