@@ -2,3 +2,6 @@
 name = "call-state-service"
 version = "1.0.0"
 requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+markers = ["slow: slower PostgreSQL-backed property tests"]

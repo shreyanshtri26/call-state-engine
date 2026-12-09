@@ -45,6 +45,8 @@ python -m alembic upgrade head
 
 API and projector unit tests use SQLite. The PostgreSQL concurrency integration test runs when `TEST_DATABASE_URL` points to an isolated PostgreSQL test database. GitHub Actions provisions PostgreSQL 16, applies the migration, and runs the full suite.
 
+The PostgreSQL model-based test compares every API write with an independent max-key reference model over generated interleavings, exact replays/conflicts, per-call IDs, offset/equal/future timestamps, metadata, and stored event counts. It runs 50 Hypothesis examples and is marked `slow`; run it with `TEST_DATABASE_URL=... python -m pytest tests/integration/test_model_based.py`.
+
 ## Known gaps
 
 - Webhook signature verification, shared-secret rotation, and request authentication are not implemented.
