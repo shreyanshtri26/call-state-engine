@@ -1,6 +1,8 @@
 from datetime import datetime, timezone
 from itertools import permutations
 
+from hypothesis import given, settings, strategies as st
+
 from app.domain.projector import Projection, project
 
 
@@ -39,3 +41,22 @@ def test_terminal_status_tie_is_deterministic():
 
     assert project(completed, failed) == project(failed, completed)
     assert project(completed, failed) == completed
+
+
+@settings(max_examples=100)
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from(["initiated", "ringing", "in-progress", "completed", "failed"]),
+            st.integers(min_value=0, max_value=59),
+        ),
+        max_size=20,
+    )
+)
+def test_projector_converges_for_generated_orders_and_replays(items):
+    events = tuple(event(f"evt_{index:02d}", status, minute) for index, (status, minute) in enumerate(items))
+    expected = max(events, key=lambda item: item.key) if events else None
+
+    assert fold(events) == expected
+    assert fold(tuple(reversed(events))) == expected
+    assert fold(events + events) == expected

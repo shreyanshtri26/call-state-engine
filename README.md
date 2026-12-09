@@ -1,41 +1,58 @@
 # Call State Engine
 
-A small FastAPI service that accepts telephony call status webhooks and exposes the current state of each call. The projection uses a max over a total order, so any delivery order and replay pattern converge to the same result. PostgreSQL stores the event history and a query-ready per-call state.
+Call State Engine accepts telephony status webhooks and serves the current state and event history for each call. The current-state projector takes a maximum over a total order, so distinct events converge under any delivery order and exact replay pattern.
 
-## Run locally
+## Start locally
 
-Requires Docker with Compose. Start API and PostgreSQL with one command:
+Requires Docker with Compose and GNU Make if using the `make` shortcut.
 
 ```sh
 docker compose up --build
 ```
 
-API docs: http://localhost:8000/docs. PostgreSQL data persists in the `postgres_data` volume. Stop with `docker compose down` (add `-v` to remove persisted data).
+Or run `make up`. The API waits for PostgreSQL, applies Alembic migrations, and listens on <http://localhost:8000>. Interactive API docs are at <http://localhost:8000/docs>. PostgreSQL data persists in a Compose volume; `docker compose down -v` removes it.
 
 ## API
 
-- `POST /webhooks/calls` (also available at legacy `/webhooks/call-status`) accepts `{ "event_id", "call_id", "status", "timestamp", "metadata" }`; returns `200` and a `duplicate` flag after the transaction commits.
-- `GET /calls/{call_id}` returns the projected status, source event timestamp and ID, winning metadata, unique event count, and projection revision; returns `404` if no event is known.
-- `GET /calls/{call_id}/events` returns the ordered event audit log with pagination.
-- `GET /healthz` is liveness; `GET /readyz` checks database connectivity.
-- `GET /health` returns a basic liveness response.
+Send a webhook:
 
-## Decisions
+```sh
+curl -X POST http://localhost:8000/webhooks/calls \
+  -H 'Content-Type: application/json' \
+  -d '{"event_id":"evt_done","call_id":"call_123","status":"completed","timestamp":"2024-01-15T10:30:00Z","metadata":{"provider":"example"}}'
+```
 
-- **Duplicate delivery:** `event_id` is the primary key of the event ledger. Repeating an identical event is acknowledged with `duplicate: true` and does not mutate state. Reusing an ID with a different canonical payload logs a warning, keeps the first event, and returns `200` with `duplicate: true`.
-- **Out-of-order delivery:** current state is selected by the maximum `(status rank, provider timestamp, event_id)`: `initiated=10 < ringing=20 < in-progress=30 < completed=failed=40`. This lexicographic order is deterministic and convergent across arrival order and replay. Within a rank, later provider timestamps win; equal timestamps use lexicographically greatest event ID.
-- **Auditability:** insert into the event ledger and upsert per-call state in the same transaction. The database unique key resolves duplicate races, and a conditional state upsert serializes concurrent events for one call. Losing unique events remain in the audit ledger. `event_count` counts unique accepted events; `revision` increments only when the projection advances.
-- **Terminal tie-break:** `completed` and `failed` share rank 40. The later provider timestamp wins, then lexicographically greatest event ID. This deterministic rule is an explicit product decision to revisit with provider/domain owners.
-- **Validation:** reject unknown statuses, blank IDs, naive timestamps, and extra top-level fields.
+- `POST /webhooks/calls` returns `200` only after the event and projection commit. `/webhooks/call-status` remains as a compatibility alias.
+- `GET /calls/{call_id}` returns the projected status, winning timestamp/event/metadata, accepted unique event count, and projection revision. Unknown calls return `404`.
+- `GET /calls/{call_id}/events?limit=100&offset=0` returns the accepted event log in timestamp and event-ID order.
+- `GET /healthz` is liveness; `GET /readyz` pings PostgreSQL and returns `503` while it is unavailable.
 
-## Tests
+## Correctness decisions
 
-Run `python -m pytest`. Unit-level API tests use SQLite to avoid requiring a running PostgreSQL service; production/local compose uses PostgreSQL.
+- **Duplicates:** `event_id` is the primary key in the event log. `INSERT ... ON CONFLICT DO NOTHING` is the deduplication authority, including across service replicas. Replays do not touch the projection. The service hashes canonical JSON; if an ID is reused with a different payload, it logs a warning, preserves the first event, and responds with `duplicate: true`.
+- **Ordering:** state is the maximum `(rank, provider timestamp, event_id)`, where `initiated=10 < ringing=20 < in-progress=30 < completed=failed=40`. Rank wins before timestamp; within one rank, later provider timestamps win; ties use lexicographically greatest event ID. Exact replays and any ordering of unique events converge to the same maximum.
+- **Terminal tie-break:** `completed` and `failed` share rank. Later timestamp wins and equal timestamps use event ID. This is a deterministic product assumption that should be confirmed with telephony/domain owners.
+- **Audit and transaction:** every unique event, including a losing/late event, remains in the append-only log. A single unit of work inserts the event and conditionally upserts state. The per-call upsert serializes concurrent updates in PostgreSQL. `event_count` counts unique events; `revision` changes only when the winning projection changes.
+- **Boundaries:** request schemas and validation, stateless routes, orchestration services, repositories, transaction handling, and ORM models are separate. `app/domain` stays free of FastAPI and database imports; a test enforces that rule.
+- **Validation:** unknown statuses, blank IDs, naive timestamps, and extra top-level fields are rejected before persistence.
+
+## Tests and migrations
+
+```sh
+python -m pytest -q
+python -m alembic upgrade head
+```
+
+API and projector unit tests use SQLite. The PostgreSQL concurrency integration test runs when `TEST_DATABASE_URL` points to an isolated PostgreSQL test database. GitHub Actions provisions PostgreSQL 16, applies the migration, and runs the full suite.
 
 ## Known gaps
 
-For a production deployment, add schema migrations, webhook authentication/signature checks, rate limiting, structured observability, and concurrency-focused integration tests against PostgreSQL. The rank order is a product assumption; if a provider offers an authoritative sequence number, it should replace timestamp ordering within each rank.
+- Webhook signature verification, shared-secret rotation, and request authentication are not implemented.
+- No rate limiting, provider-specific timestamp sanity checks, dead-letter quarantine, retention/archival, or production observability/metrics.
+- No multi-region or database failover configuration.
+- Concurrency coverage is exercised in CI against PostgreSQL, but behavior under production-sized load still needs measurement.
+- Provider event IDs are assumed immutable. A payload conflict is logged and the first accepted body wins.
 
-## One improvement with more time
+## With more time
 
-Add provider-specific signature verification and replay protection, including key rotation, before accepting webhooks.
+Move projection work to an outbox and queue partitioned by `call_id`. The database transaction would still durably deduplicate and append the event, while consumers use the same pure max-projector and can be scaled or replayed independently. Before that, add provider signature verification and confirm the `completed` versus `failed` tie-break with domain owners.

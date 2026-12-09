@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, Integer, String, func
+from sqlalchemy import DateTime, Index, Integer, String, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.sqlite import JSON as SQLiteJSON
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -13,6 +13,7 @@ class Base(DeclarativeBase):
 
 class WebhookEvent(Base):
     __tablename__ = "webhook_events"
+    __table_args__ = (Index("ix_webhook_events_call_timestamp", "call_id", "timestamp"),)
 
     event_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     call_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
@@ -25,6 +26,7 @@ class WebhookEvent(Base):
 
 class CallState(Base):
     __tablename__ = "call_states"
+    __table_args__ = (Index("ix_call_states_status", "status"),)
 
     call_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
