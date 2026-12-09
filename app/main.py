@@ -4,15 +4,16 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, ConfigDict, field_validator
-from sqlalchemy import DateTime, Integer, String, create_engine, select
+from app.domain.projector import Projection, should_apply
+from app.domain.status import Status, rank_for
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import DateTime, Integer, String, create_engine
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.sqlite import JSON as SQLiteJSON
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 DATABASE_URL = "postgresql+psycopg://postgres:postgres@localhost:5432/call_state"
-STATUS_RANK = {"initiated": 10, "ringing": 20, "in-progress": 30, "completed": 40, "failed": 40}
 
 
 class Base(DeclarativeBase):
@@ -45,9 +46,9 @@ class EventIn(BaseModel):
 
     event_id: str
     call_id: str
-    status: Literal["initiated", "ringing", "in-progress", "completed", "failed"]
+    status: Status
     timestamp: datetime
-    metadata: dict[str, Any] = {}
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("event_id", "call_id")
     @classmethod
@@ -104,12 +105,15 @@ def create_app(engine: Engine | None = None, *, create_schema: bool = True) -> F
             session.add(WebhookEvent(event_id=event.event_id, call_id=event.call_id, status=event.status, timestamp=event.timestamp, metadata_json=event.metadata))
             state = session.get(CallState, event.call_id)
             if state is None:
-                session.add(CallState(call_id=event.call_id, status=event.status, timestamp=event.timestamp, event_id=event.event_id, status_rank=STATUS_RANK[event.status]))
-            elif (STATUS_RANK[event.status], event.timestamp, event.event_id) > (state.status_rank, state.timestamp, state.event_id):
+                session.add(CallState(call_id=event.call_id, status=event.status, timestamp=event.timestamp, event_id=event.event_id, status_rank=rank_for(event.status)))
+            elif should_apply(
+                Projection(state.status, state.timestamp, state.event_id),
+                Projection(event.status, event.timestamp, event.event_id),
+            ):
                 state.status = event.status
                 state.timestamp = event.timestamp
                 state.event_id = event.event_id
-                state.status_rank = STATUS_RANK[event.status]
+                state.status_rank = rank_for(event.status)
                 state.revision += 1
 
         return EventOut(event_id=event.event_id, call_id=event.call_id, status=event.status, timestamp=event.timestamp, duplicate=False)
