@@ -7,13 +7,14 @@ import logging
 import os
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from app.domain.status import Status, rank_for
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import DateTime, Integer, String, case, create_engine, func, tuple_
+from sqlalchemy import DateTime, Integer, String, case, create_engine, func, select, text, tuple_
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.sqlite import JSON as SQLiteJSON
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
@@ -89,7 +90,18 @@ class StateOut(BaseModel):
     status: str
     timestamp: datetime
     event_id: str
+    metadata: dict[str, Any]
+    event_count: int
     revision: int
+
+
+class EventRecordOut(BaseModel):
+    event_id: str
+    call_id: str
+    status: str
+    timestamp: datetime
+    metadata: dict[str, Any]
+    received_at: datetime
 
 
 def make_engine(url: str) -> Engine:
@@ -104,6 +116,7 @@ def create_app(engine: Engine | None = None, *, create_schema: bool = True) -> F
     app = FastAPI(title="Call State API", version="1.0.0")
     app.state.engine = database
 
+    @app.post("/webhooks/calls", response_model=EventOut, status_code=200)
     @app.post("/webhooks/call-status", response_model=EventOut, status_code=200)
     def ingest_event(event: EventIn) -> EventOut:
         payload = event.model_dump(mode="json")
@@ -166,11 +179,48 @@ def create_app(engine: Engine | None = None, *, create_schema: bool = True) -> F
             state = session.get(CallState, call_id)
             if state is None:
                 raise HTTPException(status_code=404, detail="call not found")
-            return StateOut(call_id=state.call_id, status=state.status, timestamp=state.timestamp, event_id=state.event_id, revision=state.revision)
+            return StateOut(call_id=state.call_id, status=state.status, timestamp=state.timestamp, event_id=state.event_id, metadata=state.metadata_json, event_count=state.event_count, revision=state.revision)
 
+    @app.get("/calls/{call_id}/events", response_model=list[EventRecordOut])
+    def get_call_events(
+        call_id: str,
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> list[EventRecordOut]:
+        with Session(database) as session:
+            rows = session.scalars(
+                select(WebhookEvent)
+                .where(WebhookEvent.call_id == call_id)
+                .order_by(WebhookEvent.timestamp.asc(), WebhookEvent.event_id.asc())
+                .offset(offset)
+                .limit(limit)
+            ).all()
+            return [
+                EventRecordOut(
+                    event_id=row.event_id,
+                    call_id=row.call_id,
+                    status=row.status,
+                    timestamp=row.timestamp,
+                    metadata=row.metadata_json,
+                    received_at=row.received_at,
+                )
+                for row in rows
+            ]
+
+    @app.get("/healthz")
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/readyz")
+    def readiness() -> dict[str, str]:
+        try:
+            with Session(database) as session:
+                session.execute(text("SELECT 1"))
+        except SQLAlchemyError as exc:
+            logger.error("database_readiness_failed", exc_info=exc)
+            raise HTTPException(status_code=503, detail="database unavailable") from exc
+        return {"status": "ready"}
 
     return app
 

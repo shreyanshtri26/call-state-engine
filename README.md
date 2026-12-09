@@ -14,8 +14,10 @@ API docs: http://localhost:8000/docs. PostgreSQL data persists in the `postgres_
 
 ## API
 
-- `POST /webhooks/call-status` accepts `{ "event_id", "call_id", "status", "timestamp", "metadata" }`; returns `200` and a `duplicate` flag after the transaction commits.
-- `GET /calls/{call_id}` returns the latest status, source event timestamp and ID, and a revision; returns `404` if no event is known.
+- `POST /webhooks/calls` (also available at legacy `/webhooks/call-status`) accepts `{ "event_id", "call_id", "status", "timestamp", "metadata" }`; returns `200` and a `duplicate` flag after the transaction commits.
+- `GET /calls/{call_id}` returns the projected status, source event timestamp and ID, winning metadata, unique event count, and projection revision; returns `404` if no event is known.
+- `GET /calls/{call_id}/events` returns the ordered event audit log with pagination.
+- `GET /healthz` is liveness; `GET /readyz` checks database connectivity.
 - `GET /health` returns a basic liveness response.
 
 ## Decisions

@@ -85,3 +85,48 @@ def test_status_rank_precedes_timestamp():
     assert api.post("/webhooks/call-status", json=completed).status_code == 200
     assert api.post("/webhooks/call-status", json=later_progress).status_code == 200
     assert api.get("/calls/call_2").json()["status"] == "completed"
+
+
+def test_audit_log_contains_losing_events_and_state_counts_all_events():
+    api = client()
+    completed = {
+        "event_id": "evt_done",
+        "call_id": "call_audit",
+        "status": "completed",
+        "timestamp": "2024-01-15T10:30:00Z",
+        "metadata": {"result": "ok"},
+    }
+    progress = {
+        "event_id": "evt_progress",
+        "call_id": "call_audit",
+        "status": "in-progress",
+        "timestamp": "2024-01-15T10:20:00Z",
+        "metadata": {},
+    }
+    api.post("/webhooks/calls", json=completed)
+    api.post("/webhooks/calls", json=progress)
+
+    state = api.get("/calls/call_audit").json()
+    events = api.get("/calls/call_audit/events").json()
+    assert state["status"] == "completed"
+    assert state["event_count"] == 2
+    assert state["metadata"] == {"result": "ok"}
+    assert [item["event_id"] for item in events] == ["evt_progress", "evt_done"]
+
+
+def test_health_and_readiness_endpoints():
+    api = client()
+    assert api.get("/healthz").json() == {"status": "ok"}
+    assert api.get("/readyz").json() == {"status": "ready"}
+
+
+def test_invalid_status_and_naive_timestamp_are_rejected():
+    api = client()
+    payload = {
+        "event_id": "evt_invalid",
+        "call_id": "call_invalid",
+        "status": "unknown",
+        "timestamp": "2024-01-15T10:30:00",
+        "metadata": {},
+    }
+    assert api.post("/webhooks/calls", json=payload).status_code == 422
