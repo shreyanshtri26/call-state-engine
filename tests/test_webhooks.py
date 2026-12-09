@@ -2,7 +2,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
 
-from app.main import Base, create_app
+from app.db.models_orm import Base
+from app.main import create_app
 
 
 def client():
